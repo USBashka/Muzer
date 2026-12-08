@@ -76,38 +76,38 @@ fn copy_selection_from_a_rendered_card() {
     fs::remove_dir(dir).unwrap();
 }
 
+fn test_track(name: &str, index: usize, vote: i32) -> Track {
+    let mut vector = vec![0.0; analysis::DIM];
+    vector[index] = 1.0;
+    Track {
+        path: name.into(),
+        title: name.into(),
+        artist: String::new(),
+        credits: Vec::new(),
+        album: String::new(),
+        secs: 10.,
+        cover: String::new(),
+        embedded: false,
+        artist_vote: 0,
+        lang: String::new(),
+        style: String::new(),
+        vector,
+        vote,
+        plays: 0,
+        last: 0,
+        voted: 0,
+        score: 0.0,
+    }
+}
 #[test]
 fn votes_and_history_change_the_recommendation_order() {
-    let make = |name: &str, index: usize, vote| {
-        let mut vector = vec![0.0; analysis::DIM];
-        vector[index] = 1.0;
-        Track {
-            path: name.into(),
-            title: name.into(),
-            artist: String::new(),
-            credits: Vec::new(),
-            album: String::new(),
-            secs: 10.,
-            cover: String::new(),
-            embedded: false,
-            artist_vote: 0,
-            lang: String::new(),
-            style: String::new(),
-            vector,
-            vote,
-            plays: 0,
-            last: 0,
-            voted: 0,
-            score: 0.0,
-        }
-    };
     let mut tracks = vec![
-        make("liked", 0, 1),
-        make("similar", 0, 0),
-        make("hidden", 1, -1),
-        make("similar to hidden", 1, 0),
-        make("unrelated", 2, 0),
-        make("heard", 0, 0),
+        test_track("liked", 0, 1),
+        test_track("similar", 0, 0),
+        test_track("hidden", 1, -1),
+        test_track("similar to hidden", 1, 0),
+        test_track("unrelated", 2, 0),
+        test_track("heard", 0, 0),
     ];
     let now = library::now();
     tracks[5].plays = 3;
@@ -131,6 +131,48 @@ fn votes_and_history_change_the_recommendation_order() {
     assert_eq!(library::language("Моя весна"), "Русский");
     assert_eq!(library::language("The Quiet Night"), "Английский");
     assert_eq!(library::language("02"), "");
+}
+
+#[test]
+fn next_recommendation_draws_only_playable_tracks_in_proportion_to_scores() {
+    let mut tracks: Vec<_> = [
+        "low",
+        "high",
+        "current",
+        "hidden track",
+        "hidden artist",
+        "broken",
+    ]
+    .into_iter()
+    .map(|name| test_track(name, 0, 0))
+    .collect();
+    for (t, score) in tracks.iter_mut().zip([20., 80., 200., -500., 200., 200.]) {
+        t.score = score;
+    }
+    tracks[3].vote = -1;
+    tracks[4].artist_vote = -1;
+    let failed = HashSet::from(["broken".to_owned()]);
+    let draw = |tracks: &[Track], roll| {
+        library::pick_recommendation(tracks, Some("current"), &failed, roll)
+    };
+    let mut counts = [0; 6];
+    for ticket in 0..100 {
+        counts[draw(&tracks, (ticket as f64 + 0.5) / 100.).unwrap()] += 1;
+    }
+    assert_eq!(counts, [20, 80, 0, 0, 0, 0]);
+
+    tracks[0].score = -2.;
+    tracks[1].score = 0.;
+    assert_eq!(draw(&tracks, 0.249), Some(0));
+    assert_eq!(draw(&tracks, 0.25), Some(1));
+    tracks[1].score = -2.;
+    assert_eq!(draw(&tracks, 0.499), Some(0));
+    assert_eq!(draw(&tracks, 0.5), Some(1));
+    tracks[0].vote = -1;
+    assert_eq!(draw(&tracks, 0.), Some(1));
+    tracks[1].vote = -1;
+    assert_eq!(draw(&tracks, 0.5), None);
+    assert_eq!(draw(&[], 0.), None);
 }
 
 #[test]

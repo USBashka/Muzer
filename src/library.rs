@@ -219,14 +219,16 @@ pub fn score(t: &mut Track, profile: &[f32], stamp: i64) {
         - 12.0 * (t.plays as f32).ln_1p()
         - recent;
 }
+fn recommendation_ids<'a>(
+    tracks: &'a [Track],
+    except: Option<&'a str>,
+) -> impl Iterator<Item = usize> + Clone + 'a {
+    (0..tracks.len()).filter(move |&i| {
+        tracks[i].vote >= 0 && tracks[i].artist_vote >= 0 && Some(tracks[i].path.as_str()) != except
+    })
+}
 pub fn recommended(tracks: &[Track], except: Option<&str>) -> Vec<usize> {
-    let mut ids: Vec<_> = (0..tracks.len())
-        .filter(|&i| {
-            tracks[i].vote >= 0
-                && tracks[i].artist_vote >= 0
-                && Some(tracks[i].path.as_str()) != except
-        })
-        .collect();
+    let mut ids: Vec<_> = recommendation_ids(tracks, except).collect();
     ids.sort_by(|&a, &b| {
         tracks[b]
             .score
@@ -234,6 +236,33 @@ pub fn recommended(tracks: &[Track], except: Option<&str>) -> Vec<usize> {
             .then_with(|| hash(&tracks[a].path).cmp(&hash(&tracks[b].path)))
     });
     ids
+}
+pub fn pick_recommendation(
+    tracks: &[Track],
+    except: Option<&str>,
+    failed: &HashSet<String>,
+    roll: f64,
+) -> Option<usize> {
+    let candidates = recommendation_ids(tracks, except)
+        .filter(|&i| !failed.contains(&tracks[i].path))
+        .map(|i| (i, f64::from(tracks[i].score)));
+    let minimum = candidates
+        .clone()
+        .map(|(_, score)| score)
+        .reduce(f64::min)?;
+    let offset = if minimum <= 0.0 { 1.0 - minimum } else { 0.0 };
+    let weighted = candidates.map(|(i, score)| (i, score + offset));
+    let total: f64 = weighted.clone().map(|(_, weight)| weight).sum();
+    let mut ticket = roll * total;
+    let mut last = None;
+    for (i, weight) in weighted {
+        if ticket < weight {
+            return Some(i);
+        }
+        ticket -= weight;
+        last = Some(i);
+    }
+    last
 }
 pub fn language(title: &str) -> String {
     let clean = title

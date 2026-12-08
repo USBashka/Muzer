@@ -573,17 +573,19 @@ impl App {
         self.list();
         Ok(())
     }
-    fn next(&mut self) -> Result<()> {
-        let order = if let Some(name) = &self.queue_artist {
+    fn sequential_queue(&self) -> Option<Vec<usize>> {
+        if let Some(name) = &self.queue_artist {
             let ids = self.artist_tracks(name);
             let start = ids
                 .iter()
                 .position(|&i| Some(&self.tracks[i].path) == self.current.as_ref())
                 .map_or(0, |p| p + 1);
-            ids.into_iter()
-                .skip(start)
-                .filter(|&i| self.tracks[i].vote >= 0 && self.tracks[i].artist_vote >= 0)
-                .collect()
+            Some(
+                ids.into_iter()
+                    .skip(start)
+                    .filter(|&i| self.tracks[i].vote >= 0 && self.tracks[i].artist_vote >= 0)
+                    .collect(),
+            )
         } else if self.playlist
             && self
                 .current
@@ -599,15 +601,25 @@ impl App {
                 .iter()
                 .position(|&i| Some(&self.tracks[i].path) == self.current.as_ref())
                 .unwrap_or(0);
-            ids.into_iter().skip(pos + 1).collect()
+            Some(ids.into_iter().skip(pos + 1).collect())
         } else {
-            library::recommended(&self.tracks, self.current.as_deref())
-        };
+            None
+        }
+    }
+    fn next(&mut self) -> Result<()> {
+        let mut queue = self.sequential_queue().map(Vec::into_iter);
         let mut last = None;
-        for i in order {
-            if self.failed.contains(&self.tracks[i].path) {
-                continue;
-            }
+        loop {
+            let next = match &mut queue {
+                Some(queue) => queue.find(|&i| !self.failed.contains(&self.tracks[i].path)),
+                None => library::pick_recommendation(
+                    &self.tracks,
+                    self.current.as_deref(),
+                    &self.failed,
+                    fastrand::f64(),
+                ),
+            };
+            let Some(i) = next else { break };
             match self.play(i, true) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
