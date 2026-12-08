@@ -1,4 +1,4 @@
-<h1><img src="docs/muzer.png" width="48" height="48" align="middle" alt=""> Muzer</h1>
+<h1><img src="docs/muzer.png" width="44" height="44" align="top" alt=""> Muzer</h1>
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-2675BF)](https://github.com/USBashka/Muzer/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-2021-A94724?logo=rust&logoColor=white)](https://www.rust-lang.org/)
