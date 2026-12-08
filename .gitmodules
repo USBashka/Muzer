@@ -1,0 +1,3 @@
+[submodule "vendor/rusterize"]
+	path = vendor/rusterize
+	url = https://github.com/USBashka/Rusterize.git

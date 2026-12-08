@@ -1,0 +1,262 @@
+use super::*;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+#[test]
+fn copy_selection_from_a_rendered_card() {
+    let dir = std::env::temp_dir().join(format!(
+        "muzer-selection-{}-{}",
+        std::process::id(),
+        library::now()
+    ));
+    let mut app = App::new(dir.clone(), vec![]).unwrap();
+    let page = online::Query::Artist("Проверка".into());
+    let body = "Линия со знаком 🎵 и буквой Ё.\n\nВторой абзац с текстом.";
+    app.online.entries.insert(
+        page.key(),
+        online::Info {
+            text: body.into(),
+            expires: i64::MAX,
+            ..Default::default()
+        },
+    );
+    app.page = Some(page);
+    let mut engine = Engine::new(app);
+    engine.dispatch(Event::Resize(Viewport::new(1120., 760., 1.)));
+    engine.frame(0.).unwrap();
+    let send = |engine: &mut Engine<App>, key| {
+        engine.dispatch(Event::Key {
+            key: Key::Unknown(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        })
+    };
+    let clipboard = |engine: &mut Engine<App>| {
+        while let Some((_, r)) = engine.pop_native_request() {
+            if let native::NativeRequest::WriteClipboard(s) = r {
+                return s;
+            }
+        }
+        panic!("No clipboard write from Ctrl+C")
+    };
+    for (phase, x, y, buttons) in [
+        (PointerPhase::Down, 413., 215., 1),
+        (PointerPhase::Move, 539., 215., 1),
+        (PointerPhase::Up, 539., 215., 0),
+    ] {
+        engine.dispatch(Event::Pointer {
+            id: 0,
+            phase,
+            position: Point::new(x, y),
+            buttons,
+        });
+    }
+    send(&mut engine, 67);
+    let copied = clipboard(&mut engine);
+    assert!(
+        copied.starts_with("Линия") && body.starts_with(&copied) && copied.len() < body.len(),
+        "{copied}"
+    );
+    send(&mut engine, 65);
+    send(&mut engine, 67);
+    assert_eq!(clipboard(&mut engine), format!("Проверка\n\n{body}"));
+    drop(engine);
+    for name in ["library.sqlite", "Лайки.m3u8"] {
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    for name in ["covers", "online"] {
+        fs::remove_dir(dir.join(name)).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn votes_and_history_change_the_recommendation_order() {
+    let make = |name: &str, index: usize, vote| {
+        let mut vector = vec![0.0; analysis::DIM];
+        vector[index] = 1.0;
+        Track {
+            path: name.into(),
+            title: name.into(),
+            artist: String::new(),
+            credits: Vec::new(),
+            album: String::new(),
+            secs: 10.,
+            cover: String::new(),
+            embedded: false,
+            artist_vote: 0,
+            lang: String::new(),
+            style: String::new(),
+            vector,
+            vote,
+            plays: 0,
+            last: 0,
+            voted: 0,
+            score: 0.0,
+        }
+    };
+    let mut tracks = vec![
+        make("liked", 0, 1),
+        make("similar", 0, 0),
+        make("hidden", 1, -1),
+        make("similar to hidden", 1, 0),
+        make("unrelated", 2, 0),
+        make("heard", 0, 0),
+    ];
+    let now = library::now();
+    tracks[5].plays = 3;
+    tracks[5].last = now;
+    let p = library::profile(&tracks);
+    for t in &mut tracks {
+        library::score(t, &p, now);
+    }
+    assert!(tracks[1].score > tracks[4].score && tracks[4].score > tracks[3].score);
+    assert!(tracks[1].score > tracks[5].score);
+    let ids = library::recommended(&tracks, Some("liked"));
+    assert_eq!(ids[0], 1);
+    assert!(!ids.contains(&2));
+    assert!(!ids.contains(&0));
+    tracks[4].artist_vote = 1;
+    let before = tracks[4].score;
+    library::score(&mut tracks[4], &p, now);
+    assert_eq!(tracks[4].score, before + 20.);
+    tracks[4].artist_vote = -1;
+    assert!(!library::recommended(&tracks, None).contains(&4));
+    assert_eq!(library::language("Моя весна"), "Русский");
+    assert_eq!(library::language("The Quiet Night"), "Английский");
+    assert_eq!(library::language("02"), "");
+}
+
+#[test]
+fn legacy_profile_keeps_ratings_and_uses_the_available_copy() {
+    let dir = std::env::temp_dir().join(format!(
+        "muzer-migration-{}-{}",
+        std::process::id(),
+        library::now()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let old = Connection::open(dir.join("library.sqlite")).unwrap();
+    old.execute_batch("CREATE TABLE roots(path TEXT PRIMARY KEY COLLATE NOCASE);
+        INSERT INTO roots VALUES('Music');
+        CREATE TABLE tracks(path TEXT PRIMARY KEY COLLATE NOCASE, stamp TEXT NOT NULL, title TEXT NOT NULL, artist TEXT, album TEXT, secs REAL, cover TEXT, embedded TEXT, style TEXT DEFAULT '', vector BLOB, vote INTEGER DEFAULT 0, plays INTEGER DEFAULT 0, last INTEGER DEFAULT 0, voted INTEGER DEFAULT 0, present INTEGER DEFAULT 1);
+        INSERT INTO tracks(path,stamp,title,artist,album,secs,cover,embedded,vote,plays,last,voted,present) VALUES
+        ('old.flac','a','ß äî ñë¸ç','Artist','Album',40,'','',1,5,20,30,0),
+        ('copy.flac','b','ß äî ñë¸ç','Artist','Album',40,'sidecar','embedded',0,2,40,0,1);").unwrap();
+    drop(old);
+    let db = library::open(&dir).unwrap();
+    db.execute_batch("INSERT INTO identities(path,stamp,grp) VALUES('old.flac','a','group'),('copy.flac','b','group');").unwrap();
+    let tracks = library::tracks(&db).unwrap();
+    assert_eq!(library::roots(&db).unwrap(), [PathBuf::from("Music")]);
+    assert_eq!(tracks.len(), 1);
+    let t = &tracks[0];
+    assert_eq!(
+        (&*t.title, &*t.cover, t.vote, t.plays, t.last),
+        ("Я до слёз", "embedded", 1, 7, 40)
+    );
+    library::write_likes(&db, &dir).unwrap();
+    let list = fs::read_to_string(dir.join("Лайки.m3u8")).unwrap();
+    assert!(list.contains("Я до слёз") && list.contains("copy.flac") && !list.contains("old.flac"));
+    drop(db);
+    for file in [dir.join("library.sqlite"), dir.join("Лайки.m3u8")] {
+        fs::remove_file(file).unwrap();
+    }
+    fs::remove_dir(dir.join("covers")).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+// Exercises Windows' real HDROP ownership and window-message dispatch on the UI thread.
+#[test]
+#[ignore = "opens a native Windows test window"]
+fn windows_folder_drop() {
+    use rusterize::windows::api::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{LPARAM, WPARAM},
+            System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
+    use std::os::windows::ffi::OsStrExt;
+    let data = std::env::temp_dir().join(format!(
+        "volna-drop-test-{}-{}",
+        std::process::id(),
+        library::now()
+    ));
+    let root = data.join("Музыка");
+    let album = root.join("Альбом");
+    fs::create_dir_all(&album).unwrap();
+    fs::write(
+        album.join("Fixture.mp3"),
+        include_bytes!("../vendor/rusterize/examples/media/assets/demo.mp3"),
+    )
+    .unwrap();
+    let dir = data.join("profile");
+    let app = App::new(dir.clone(), vec![]).unwrap();
+    struct DropTestApp(App, String);
+    impl Application for DropTestApp {
+        fn window_options(&self) -> WindowOptions {
+            self.0.window_options().with_title(&self.1)
+        }
+        fn native_event(&mut self, m: WindowMessage) -> Option<LRESULT> {
+            self.0.native_event(m)
+        }
+        fn event(&mut self, e: Event, c: &mut rusterize::Context) {
+            self.0.event(e, c)
+        }
+        fn draw(&mut self, c: &mut Canvas, v: Viewport) {
+            self.0.draw(c, v)
+        }
+    }
+    let title = format!("Volna test {}", std::process::id());
+    let thread_title = title.clone();
+    let test = std::thread::spawn(move || unsafe {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let hwnd = loop {
+            if let Ok(hwnd) = FindWindowW(None, &HSTRING::from(&thread_title)) {
+                break hwnd;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        let units: Vec<_> = root.as_os_str().encode_wide().chain([0, 0]).collect();
+        let mut bytes = Vec::new();
+        for n in [20u32, 0, 0, 0, 1] {
+            bytes.extend(n.to_le_bytes());
+        }
+        for n in units {
+            bytes.extend(n.to_le_bytes());
+        }
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
+        let target = GlobalLock(mem) as *mut u8;
+        assert!(!target.is_null());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+        let _ = GlobalUnlock(mem);
+        PostMessageW(Some(hwnd), WM_DROPFILES, WPARAM(mem.0 as usize), LPARAM(0)).unwrap();
+        let db = library::open(&dir).unwrap();
+        let mut passed = false;
+        while Instant::now() < deadline {
+            if db
+                .query_row(
+                    "SELECT count(*) FROM tracks WHERE length(vector)=5120 AND style<>''",
+                    [],
+                    |r| r.get::<_, usize>(0),
+                )
+                .unwrap_or(0)
+                == 1
+            {
+                passed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+        assert!(passed, "folder drop / analysis did not finish");
+    });
+    rusterize::run_app(DropTestApp(app, title)).unwrap();
+    test.join().unwrap();
+}
