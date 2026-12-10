@@ -5,6 +5,34 @@ use std::{
 };
 
 #[test]
+fn support_button_opens_boosty_at_each_header_width() {
+    let dir = std::env::temp_dir().join(format!(
+        "muzer-support-{}-{}",
+        std::process::id(),
+        library::now()
+    ));
+    let mut engine = Engine::new(App::new(dir.clone(), vec![]).unwrap());
+    for (width, center_x) in [(720., 635.), (1120., 905.), (1280., 1065.)] {
+        engine.dispatch(Event::Resize(Viewport::new(width, 760., 1.)));
+        engine.frame(0.).unwrap();
+        for (phase, buttons) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+            engine.dispatch(Event::Pointer {
+                id: 0,
+                phase,
+                position: Point::new(center_x, 36.),
+                buttons,
+            });
+        }
+        assert!(
+            matches!(engine.pop_native_request(), Some((_, native::NativeRequest::OpenUri(url))) if url == "https://boosty.to/usbashka")
+        );
+        assert!(engine.pop_native_request().is_none());
+    }
+    drop(engine);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn copy_selection_from_a_rendered_card() {
     let dir = std::env::temp_dir().join(format!(
         "muzer-selection-{}-{}",

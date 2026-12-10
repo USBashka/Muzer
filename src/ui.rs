@@ -328,6 +328,29 @@ fn showtime(t: f64) -> String {
 fn line(c: &mut Canvas, x: f32, y: f32, end: f32) {
     c.fill_rect(rect(x, y, end - x, 1.0), LINE);
 }
+fn support_icon(c: &mut Canvas, r: Rect) {
+    c.with_save(|c| {
+        c.translate(r.x + (r.width - 28.) / 2., r.y + (r.height - 28.) / 2.);
+        let heart = Path::builder()
+            .move_to((14., 6.5))
+            .cubic_to((9.5, 0.4), (1.7, 2.4), (1.7, 9.0))
+            .cubic_to((1.7, 14.0), (7.5, 19.0), (14., 24.7))
+            .cubic_to((20.5, 19.0), (26.3, 14.0), (26.3, 9.0))
+            .cubic_to((26.3, 2.4), (18.5, 0.4), (14., 6.5))
+            .close()
+            .build();
+        c.stroke(heart, ORANGE, 1.9);
+        let dollar = Path::builder()
+            .move_to((16.7, 10.7))
+            .cubic_to((14.9, 8.6), (11.2, 9.7), (11.2, 11.6))
+            .cubic_to((11.2, 14.4), (16.8, 12.9), (16.8, 15.8))
+            .cubic_to((16.8, 18.), (13.0, 18.8), (10.9, 16.7))
+            .move_to((14., 8.))
+            .line_to((14., 19.5))
+            .build();
+        c.stroke(dollar, ORANGE, 1.35);
+    });
+}
 fn button(
     c: &mut Canvas,
     buttons: &mut Vec<(Rect, Action)>,
@@ -750,11 +773,34 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
     let pointer = app.pointer;
     app.selection.fields.clear();
     c.clear(BG);
-    c.fill_rect(rect(0.0, 0.0, split, foot), SIDE);
-    c.fill_rect(rect(split, 0.0, 1.0, foot), LINE);
+    // Clip the other three corners so only the top-right turn is visible.
+    let radius = 28.;
+    c.with_save(|c| {
+        c.clip(rect(0., 0., split + 1., foot));
+        c.rounded_rect(
+            rect(-radius, 0., split + radius + 1., foot + radius),
+            radius,
+            LINE,
+        );
+        c.rounded_rect(
+            rect(-radius, 1., split + radius, foot + radius),
+            radius - 1.,
+            SIDE,
+        );
+    });
     let compact = w < 1000.;
     let add_w = if compact { 41. } else { 160. };
     let add = rect(w - add_w - margin, 18., add_w, 36.);
+    let support = rect(add.x - 44., add.y, 36., add.height);
+    button(
+        c,
+        &mut buttons,
+        pointer,
+        support,
+        Action::Source("https://boosty.to/usbashka".into()),
+        false,
+    );
+    support_icon(c, support);
     c.rounded_rect(
         add,
         7.,
@@ -773,7 +819,7 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
         txt(
             c,
             &format!("Папок: {}", app.roots.len()),
-            add.x - 88.,
+            support.x - 88.,
             38.,
             13.,
             MUTED,
