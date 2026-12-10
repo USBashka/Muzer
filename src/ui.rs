@@ -11,6 +11,8 @@ const MUTED: Color = Color::hex(0xa6ada2);
 const FAINT: Color = Color::hex(0x788377);
 const ORANGE: Color = Color::hex(0xffa66d);
 const MINT: Color = Color::hex(0xc2d6a5);
+const SIDEBAR_BORDER: f32 = 1.;
+const COVER_RADIUS: f32 = 4.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     ForYou,
@@ -79,6 +81,7 @@ impl Artwork {
 }
 pub struct Layout {
     pub split: f32,
+    margin: f32,
     pub capacity: usize,
     pub foot: f32,
     pub start: f32,
@@ -86,8 +89,15 @@ pub struct Layout {
 pub fn layout(v: Viewport) -> Layout {
     let foot = (v.size.height - 82.0).max(400.0);
     let start = 163.0;
+    let margin = if v.size.width < 850. { 18. } else { 29. };
+    // Keep room below the cover for the title, controls and visualizer in short windows.
+    let max_cover = foot - SIDEBAR_BORDER - margin - 192.;
     Layout {
-        split: (v.size.width * 0.342).clamp(245.0, 410.0),
+        split: (v.size.width * 0.342)
+            .clamp(245.0, 410.0)
+            .round()
+            .min(max_cover + 2. * margin),
+        margin,
         capacity: ((foot - start - 27.0) / 57.0).floor().max(1.0) as usize,
         foot,
         start,
@@ -766,7 +776,7 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
     let l = layout(v);
     let split = l.split;
     let foot = l.foot;
-    let margin = if w < 850.0 { 18.0 } else { 29.0 };
+    let margin = l.margin;
     let x = split + margin;
     let right = w - margin;
     let mut buttons = Vec::new();
@@ -774,17 +784,17 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
     app.selection.fields.clear();
     c.clear(BG);
     // Clip the other three corners so only the top-right turn is visible.
-    let radius = 28.;
+    let radius = SIDEBAR_BORDER + margin + COVER_RADIUS;
     c.with_save(|c| {
-        c.clip(rect(0., 0., split + 1., foot));
+        c.clip(rect(0., 0., split + SIDEBAR_BORDER, foot));
         c.rounded_rect(
-            rect(-radius, 0., split + radius + 1., foot + radius),
+            rect(-radius, 0., split + radius + SIDEBAR_BORDER, foot + radius),
             radius,
             LINE,
         );
         c.rounded_rect(
-            rect(-radius, 1., split + radius, foot + radius),
-            radius - 1.,
+            rect(-radius, SIDEBAR_BORDER, split + radius, foot + radius),
+            radius - SIDEBAR_BORDER,
             SIDE,
         );
     });
@@ -850,17 +860,19 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
         }
     }
     let t = featured.map(|i| &app.tracks[i]);
-    let side_w = split - 2. * margin;
-    let side_s = side_w.min((foot - 217.).max(142.));
-    let art_r = rect(margin + (side_w - side_s) / 2., 25., side_s, side_s);
-    art(
-        c,
-        &mut app.art,
-        t.map_or("", |t| app.online.cover(t)),
-        art_r,
-        t.map_or(0, |t| library::hash(&t.album)),
-        false,
-    );
+    let side_s = split - 2. * margin;
+    let art_r = rect(margin, SIDEBAR_BORDER + margin, side_s, side_s);
+    c.with_save(|c| {
+        c.clip(Shape::RoundedRect(art_r, COVER_RADIUS));
+        art(
+            c,
+            &mut app.art,
+            t.map_or("", |t| app.online.cover(t)),
+            art_r,
+            t.map_or(0, |t| library::hash(&t.album)),
+            false,
+        );
+    });
     let ty = art_r.y + side_s + 17.;
     clipped(
         c,
@@ -1002,7 +1014,7 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
     let spec_bottom = foot - 19.;
     let spec_top = (ty + 126.).max(spec_bottom - 80.);
     let available = (spec_bottom - spec_top).max(7.);
-    let stride = side_w / BANDS as f32;
+    let stride = side_s / BANDS as f32;
     if available > 19. {
         line(c, margin, spec_top + available * 0.33, split - margin);
         line(c, margin, spec_top + available * 0.66, split - margin);
