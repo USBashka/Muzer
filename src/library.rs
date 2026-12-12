@@ -76,11 +76,16 @@ pub struct Track {
     pub voted: i64,
     pub score: f32,
 }
-pub fn tracks(c: &Connection) -> Result<Vec<Track>> {
-    let mut prefs = c.prepare("SELECT name,vote FROM artists")?;
-    let prefs = prefs
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+pub fn artist_votes(c: &Connection) -> Result<HashMap<String, i32>> {
+    let mut prefs = c.prepare("SELECT name,vote FROM artists ORDER BY rowid")?;
+    let votes = prefs
+        .query_map([], |r| {
+            Ok((artist_key(&r.get::<_, String>(0)?), r.get::<_, i32>(1)?))
+        })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    Ok(votes)
+}
+pub fn tracks(c: &Connection, votes: &HashMap<String, i32>) -> Result<Vec<Track>> {
     let mut q=c.prepare("SELECT path,title,artist,album,secs,cover,style,vector,rating,played,played_at,rated_at,embedded,(SELECT names FROM file_credits f WHERE f.path=catalogue.path AND f.stamp=catalogue.stamp) FROM catalogue WHERE present=1 ORDER BY path")?;
     let rows = q
         .query_map([], |r| {
@@ -88,11 +93,11 @@ pub fn tracks(c: &Connection) -> Result<Vec<Track>> {
             let artist = crate::textfix::repair(&r.get::<_, String>(2)?);
             let embedded: String = r.get(12)?;
             let blob: Option<Vec<u8>> = r.get(7)?;
-            Ok(Track {
+            let mut track = Track {
                 path: r.get(0)?,
                 lang: language(&title),
                 title,
-                artist_vote: *prefs.get(&artist.to_lowercase()).unwrap_or(&0),
+                artist_vote: 0,
                 artist,
                 credits: r
                     .get::<_, Option<String>>(13)?
@@ -117,36 +122,81 @@ pub fn tracks(c: &Connection) -> Result<Vec<Track>> {
                 last: r.get(10)?,
                 voted: r.get(11)?,
                 score: 0.0,
-            })
+            };
+            track.update_artist_vote(votes);
+            Ok(track)
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
-fn credit_matches(credit: &str, name: &str) -> bool {
-    let credit = credit.to_lowercase().replace('ё', "е");
-    if credit.trim() == name {
-        return true;
+pub fn artist_key(name: &str) -> String {
+    name.trim().to_lowercase().replace('ё', "е")
+}
+fn credit_parts(credit: &str) -> Vec<&str> {
+    // ASCII markers keep byte offsets valid for names in any script.
+    let lower = credit.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (pos, _) in lower.match_indices([' ', ';']) {
+        if pos < start {
+            continue;
+        }
+        let Some(separator) = [
+            ";",
+            " (feat. ",
+            " [feat. ",
+            " featuring ",
+            " feat. ",
+            " ft. ",
+            " feat ",
+            " ft ",
+        ]
+        .into_iter()
+        .find(|s| lower[pos..].starts_with(s)) else {
+            continue;
+        };
+        parts.push(credit[start..pos].trim());
+        start = pos + separator.len();
     }
-    let parts = credit
-        .replace(" (feat. ", ";")
-        .replace(" [feat. ", ";")
-        .replace(" featuring ", ";")
-        .replace(" feat. ", ";")
-        .replace(" ft. ", ";")
-        .replace(" feat ", ";")
-        .replace(" ft ", ";");
+    let last = credit[start..].trim();
+    parts.push(if start == 0 {
+        last
+    } else {
+        last.trim_end_matches([')', ']']).trim()
+    });
     parts
-        .split(';')
-        .any(|p| p.trim().trim_end_matches([')', ']']) == name)
 }
 impl Track {
+    pub fn update_artist_vote(&mut self, votes: &HashMap<String, i32>) {
+        let mut vote = 0;
+        if !votes.is_empty() {
+            for name in std::iter::once(self.artist.as_str()).chain(self.artists()) {
+                match votes.get(&artist_key(name)) {
+                    Some(-1) => {
+                        vote = -1;
+                        break;
+                    }
+                    Some(1) => vote = 1,
+                    _ => {}
+                }
+            }
+        }
+        self.artist_vote = vote;
+    }
+    pub fn artists(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.artist.as_str())
+            .chain(self.credits.iter().map(String::as_str))
+            .flat_map(credit_parts)
+            .filter(|s| !s.is_empty())
+    }
     pub fn credited_to(&self, normalized_name: &str) -> bool {
         !normalized_name.is_empty()
-            && (credit_matches(&self.artist, normalized_name)
+            && (artist_key(&self.artist) == normalized_name
                 || self
                     .credits
                     .iter()
-                    .any(|a| credit_matches(a, normalized_name)))
+                    .any(|a| artist_key(a) == normalized_name)
+                || self.artists().any(|a| artist_key(a) == normalized_name))
     }
 }
 pub fn roots(c: &Connection) -> Result<Vec<PathBuf>> {

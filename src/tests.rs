@@ -128,6 +128,89 @@ fn test_track(name: &str, index: usize, vote: i32) -> Track {
     }
 }
 #[test]
+fn global_search_restores_the_query_and_finds_guest_artists() {
+    let dir = std::env::temp_dir().join(format!("muzer-search-{}", fastrand::u64(..)));
+    let mut app = App::new(dir.clone(), vec![]).unwrap();
+    app.db
+        .execute_batch(
+            "
+        INSERT INTO tracks(path,stamp,title,artist,album,secs,cover,embedded,vote) VALUES
+          ('a','1','Прованс','Ёлка','Поп',5,'','a',0),
+          ('b','1','Звёзды','Север (Feat. Ёлка)','',5,'','b',0),
+          ('c','1','Прованс Live','Юг','',5,'','c',1);
+        INSERT INTO file_credits VALUES('a','1','[\"Ёлка\",\"Гость\"]');",
+        )
+        .unwrap();
+    app.reload().unwrap();
+    app.current = Some("a".into());
+    app.tab = Tab::Liked;
+    app.list();
+    assert_eq!(app.rows, [2]);
+    let mut ctx = rusterize::Context::default();
+    let ctrl = |key| Event::Key {
+        key: Key::Unknown(key),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    };
+    app.interact(ctrl(70), &mut ctx).unwrap();
+    app.interact(Event::Text("проВАНС".into()), &mut ctx)
+        .unwrap();
+    assert_eq!(app.rows, [0, 2]);
+    app.interact(ctrl(65), &mut ctx).unwrap();
+    app.interact(Event::Text("елка   звез".into()), &mut ctx)
+        .unwrap();
+    assert_eq!(app.rows, [1]);
+    assert!(app.search_artists.is_empty());
+    app.interact(ctrl(70), &mut ctx).unwrap();
+    app.interact(Event::Text("елка".into()), &mut ctx).unwrap();
+    assert_eq!(app.row_count(), 3);
+    assert_eq!(app.search_artists.len(), 1);
+    let artist = &app.search_index.artists[app.search_artists[0]];
+    assert_eq!((&*artist.name, artist.count), ("Ёлка", 2));
+    app.action(Action::Filter(Filter::Artists), &mut ctx)
+        .unwrap();
+    assert_eq!(app.row_count(), 1);
+    app.interact(ctrl(70), &mut ctx).unwrap();
+    app.interact(Event::Text("гост".into()), &mut ctx).unwrap();
+    let guest = online::Query::Artist("Гость".into());
+    app.online.entries.insert(
+        guest.key(),
+        online::Info {
+            expires: i64::MAX,
+            ..Default::default()
+        },
+    );
+    app.interact(
+        Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        },
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(app.page.as_ref(), Some(&guest));
+    assert_eq!(app.artist_rows, [0]);
+    app.artist_vote(-1).unwrap();
+    app.reload().unwrap();
+    assert_eq!(app.tracks[0].artist_vote, -1);
+    assert!(!library::recommended(&app.tracks, None).contains(&0));
+    app.navigate(false);
+    assert_eq!(app.search.as_ref().unwrap().text, "гост");
+    assert_eq!(app.row_count(), 1);
+    app.navigate(false);
+    assert!(app.search.is_none() && app.tab == Tab::Liked);
+    assert_eq!(app.rows, [2]);
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn votes_and_history_change_the_recommendation_order() {
     let mut tracks = vec![
         test_track("liked", 0, 1),
@@ -221,7 +304,7 @@ fn legacy_profile_keeps_ratings_and_uses_the_available_copy() {
     drop(old);
     let db = library::open(&dir).unwrap();
     db.execute_batch("INSERT INTO identities(path,stamp,grp) VALUES('old.flac','a','group'),('copy.flac','b','group');").unwrap();
-    let tracks = library::tracks(&db).unwrap();
+    let tracks = library::tracks(&db, &library::artist_votes(&db).unwrap()).unwrap();
     assert_eq!(library::roots(&db).unwrap(), [PathBuf::from("Music")]);
     assert_eq!(tracks.len(), 1);
     let t = &tracks[0];

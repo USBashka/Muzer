@@ -248,8 +248,8 @@ impl Selection {
     pub fn body_drag(&self) -> bool {
         self.dragging && self.anchor.is_some_and(|a| a.0 == Part::Body)
     }
-    pub fn cursor(&mut self, p: Point, ctx: &mut rusterize::Context) {
-        let active = self.blocks.iter().any(|b| b.contains(p));
+    pub fn cursor(&mut self, p: Point, editing: bool, ctx: &mut rusterize::Context) {
+        let active = editing || self.blocks.iter().any(|b| b.contains(p));
         if active != self.text_cursor {
             self.text_cursor = active;
             ctx.set_cursor(if active {

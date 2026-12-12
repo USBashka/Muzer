@@ -7,6 +7,7 @@ mod library;
 mod lyrics;
 mod online;
 mod player;
+mod search;
 mod selection;
 mod shell_drag;
 #[cfg(test)]
@@ -35,6 +36,7 @@ use rusterize::{
     },
     *,
 };
+use search::{Filter, Search};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -49,8 +51,7 @@ use ui::{Action, Tab};
 struct Location {
     page: Option<online::Query>,
     tab: Tab,
-    query: String,
-    search: bool,
+    search: Option<Search>,
     scroll: f32,
     page_scroll: f32,
     alternative: bool,
@@ -61,6 +62,7 @@ struct App {
     db: Connection,
     roots: Vec<PathBuf>,
     tracks: Vec<Track>,
+    artist_votes: HashMap<String, i32>,
     lookup: HashMap<String, usize>,
     worker: Sender<Job>,
     messages: Receiver<(u64, Notice)>,
@@ -95,8 +97,9 @@ struct App {
     show_alternative: bool,
     selection: selection::Selection,
     mouse_shift: bool,
-    query: String,
-    search: bool,
+    search: Option<Search>,
+    search_index: search::Index,
+    search_artists: Vec<usize>,
     view: Viewport,
     buttons: Vec<(Rect, Action)>,
     pressed: Option<Action>,
@@ -137,6 +140,7 @@ impl App {
             db,
             roots,
             tracks: vec![],
+            artist_votes: HashMap::new(),
             lookup: HashMap::new(),
             worker,
             messages,
@@ -170,8 +174,9 @@ impl App {
             show_alternative: false,
             selection: Default::default(),
             mouse_shift: false,
-            query: String::new(),
-            search: false,
+            search: None,
+            search_index: Default::default(),
+            search_artists: vec![],
             view: Viewport::default(),
             buttons: vec![],
             pressed: None,
@@ -194,7 +199,10 @@ impl App {
         Ok(app)
     }
     fn reload(&mut self) -> Result<()> {
-        self.tracks = library::tracks(&self.db)?;
+        let votes = library::artist_votes(&self.db)?;
+        self.tracks = library::tracks(&self.db, &votes)?;
+        self.artist_votes = votes;
+        self.search_index = search::Index::new(&self.tracks);
         self.lookup = self
             .tracks
             .iter()
@@ -223,6 +231,12 @@ impl App {
         self.list();
     }
     fn list(&mut self) {
+        if let Some(search) = &self.search {
+            (self.rows, self.search_artists) = self.search_index.find(&search.text);
+            self.limit_scroll();
+            return;
+        }
+        self.search_artists.clear();
         let mut ids = match self.tab {
             Tab::ForYou => library::recommended(&self.tracks, self.current.as_deref()),
             Tab::All => (0..self.tracks.len()).collect(),
@@ -241,23 +255,62 @@ impl App {
         if self.tab == Tab::Liked {
             ids.sort_by_key(|&i| std::cmp::Reverse(self.tracks[i].voted));
         }
-        if !self.query.is_empty() {
-            let q = self.query.to_lowercase();
-            ids.retain(|&i| {
-                let t = &self.tracks[i];
-                [&t.title, &t.artist, &t.album, &t.style, &t.lang]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&q))
-            });
-        }
         self.rows = ids;
         self.limit_scroll();
     }
+    fn visible_artists(&self) -> &[usize] {
+        let Some(search) = &self.search else {
+            return &[];
+        };
+        match search.filter {
+            Filter::Artists => &self.search_artists,
+            Filter::All if !search.text.trim().is_empty() => {
+                &self.search_artists[..self.search_artists.len().min(2)]
+            }
+            _ => &[],
+        }
+    }
+    fn row_count(&self) -> usize {
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|s| s.filter == Filter::Artists)
+        {
+            self.search_artists.len()
+        } else {
+            self.visible_artists().len() + self.rows.len()
+        }
+    }
+    fn reset_results(&mut self) {
+        self.scroll = 0.;
+        self.target_scroll = 0.;
+        self.list();
+    }
+    fn start_search(&mut self) {
+        if self.page.is_some() || self.search.is_none() {
+            self.remember_location();
+            self.enter_page(None, 0., false);
+            self.tab = Tab::All;
+            self.search = Some(Search::default());
+            self.reset_results();
+        }
+        self.selection.clear();
+        if let Some(search) = &mut self.search {
+            search.focused = true;
+            search.select_all();
+        }
+    }
+    fn typing(&self) -> bool {
+        self.page.is_none() && self.search.as_ref().is_some_and(|s| s.focused)
+    }
     fn limit_scroll(&mut self) {
-        let l = ui::layout(self.view);
-        let max = (self.rows.len() as f32 * 57. - (l.foot - l.start - 27.).max(1.)).max(0.);
+        let max = self.list_max_scroll();
         self.scroll = self.scroll.clamp(0., max);
         self.target_scroll = self.target_scroll.clamp(0., max);
+    }
+    fn list_max_scroll(&self) -> f32 {
+        let l = ui::layout(self.view);
+        (self.row_count() as f32 * 57. - (l.foot - l.start - 27.).max(1.)).max(0.)
     }
     fn scroll_geometry(&self) -> (f32, f32, f32, f32) {
         let l = ui::layout(self.view);
@@ -270,12 +323,7 @@ impl App {
             )
         } else {
             let height = (l.foot - l.start - 27.).max(1.);
-            (
-                l.start,
-                height,
-                (self.rows.len() as f32 * 57. - height).max(0.),
-                self.scroll,
-            )
+            (l.start, height, self.list_max_scroll(), self.scroll)
         };
         let thumb = (height * height / (height + max)).clamp(22.0_f32.min(height), height);
         (
@@ -306,8 +354,7 @@ impl App {
         Location {
             page: self.page.clone(),
             tab: self.tab,
-            query: self.query.clone(),
-            search: self.search,
+            search: self.search.clone(),
             scroll: self.scroll,
             page_scroll: self.page_scroll,
             alternative: self.show_alternative,
@@ -318,7 +365,7 @@ impl App {
         self.forward_stack.clear();
     }
     fn artist_tracks(&self, artist: &str) -> Vec<usize> {
-        let artist = artist.trim().to_lowercase().replace('ё', "е");
+        let artist = library::artist_key(artist);
         let mut rows: Vec<_> = self
             .tracks
             .iter()
@@ -360,7 +407,6 @@ impl App {
             return;
         }
         self.remember_location();
-        self.search = false;
         self.enter_page(Some(q), 0., false);
     }
     fn navigate(&mut self, forward: bool) {
@@ -379,7 +425,6 @@ impl App {
             self.forward_stack.push(current);
         }
         self.tab = loc.tab;
-        self.query = loc.query;
         self.search = loc.search;
         self.scroll = loc.scroll;
         self.target_scroll = loc.scroll;
@@ -415,26 +460,21 @@ impl App {
     }
     fn artist_vote(&mut self, value: i32) -> Result<()> {
         if let Some(online::Query::Artist(name)) = &self.page {
-            let key = name.to_lowercase();
-            let old = self
-                .tracks
-                .iter()
-                .find(|t| t.artist.to_lowercase() == key)
-                .map_or(0, |t| t.artist_vote);
+            let key = library::artist_key(name);
+            let old = self.artist_votes.get(&key).copied().unwrap_or_default();
             let vote = if value == old { 0 } else { value };
             self.db.execute(
                 "INSERT OR REPLACE INTO artists(name,vote) VALUES (?1,?2)",
                 params![key, vote],
             )?;
+            self.artist_votes.insert(key, vote);
             let skip = self
                 .current
                 .as_ref()
                 .and_then(|p| self.lookup.get(p))
-                .is_some_and(|&i| self.tracks[i].artist.to_lowercase() == key && vote < 0);
-            for t in &mut self.tracks {
-                if t.artist.to_lowercase() == key {
-                    t.artist_vote = vote;
-                }
+                .is_some_and(|i| self.artist_rows.contains(i) && vote < 0);
+            for &i in &self.artist_rows {
+                self.tracks[i].update_artist_vote(&self.artist_votes);
             }
             self.rank();
             if skip {
@@ -509,6 +549,7 @@ impl App {
                         let t = &mut self.tracks[i];
                         t.vector = v;
                         t.style = s;
+                        self.search_index.update_metadata(i, t);
                         library::score(t, &self.profile, library::now());
                         rerank |= t.vote != 0;
                         reorder = true;
@@ -697,22 +738,29 @@ impl App {
                 });
             }
             Action::Tab(t) => {
-                if self.tab != t || !self.query.is_empty() || self.page.is_some() {
+                if self.tab != t || self.search.is_some() || self.page.is_some() {
                     self.remember_location();
                 }
                 self.enter_page(None, 0., false);
                 self.tab = t;
-                self.scroll = 0.;
-                self.target_scroll = 0.;
-                self.query.clear();
-                self.search = false;
-                self.list();
+                self.search = None;
+                self.reset_results();
             }
-            Action::Search => {
-                self.search = !self.search;
-                if !self.search {
-                    self.query.clear();
-                    self.list();
+            Action::Search => self.start_search(),
+            Action::SearchField => {}
+            Action::ClearSearch => {
+                if let Some(search) = &mut self.search {
+                    search.focused = true;
+                    search.select_all();
+                    search.insert("");
+                    self.reset_results();
+                }
+            }
+            Action::Filter(filter) => {
+                if let Some(search) = &mut self.search {
+                    search.filter = filter;
+                    self.scroll = 0.;
+                    self.target_scroll = 0.;
                 }
             }
             Action::Row(i) => {
@@ -826,11 +874,25 @@ impl App {
                 self.pointer = position;
                 let hit = self.hit(position);
                 if matches!(phase, PointerPhase::Move) {
-                    self.selection.cursor(position, ctx);
+                    self.selection
+                        .cursor(position, hit == Some(Action::SearchField), ctx);
                 }
 
                 match phase {
                     PointerPhase::Down if buttons & 1 != 0 => {
+                        if let Some(search) = &mut self.search {
+                            match hit {
+                                Some(Action::SearchField) => {
+                                    let pos = ui::query_hit(search, self.view, position.x);
+                                    search.focused = true;
+                                    search.move_to(pos, self.mouse_shift);
+                                }
+                                Some(
+                                    Action::Filter(_) | Action::ClearSearch | Action::Scrollbar,
+                                ) => {}
+                                _ => search.focused = false,
+                            }
+                        }
                         if self.mouse_shift && self.selection.start_field(position) {
                             self.pressed = None;
                             return Ok(());
@@ -856,11 +918,12 @@ impl App {
                                 });
                             self.move_scrollbar(position.y);
                         }
-                        if self.pressed != Some(Action::Search)
-                            && self.search
-                            && self.query.is_empty()
-                        {
-                            self.search = false;
+                    }
+                    PointerPhase::Move
+                        if self.pressed == Some(Action::SearchField) && buttons & 1 != 0 =>
+                    {
+                        if let Some(search) = &mut self.search {
+                            search.move_to(ui::query_hit(search, self.view, position.x), true);
                         }
                     }
                     PointerPhase::Move if self.selection.dragging && buttons & 1 != 0 => {
@@ -931,6 +994,50 @@ impl App {
                 self.set_volume((self.output_volume() + delta).clamp(0., 1.), true)?;
             }
             Event::Key {
+                key: Key::Unknown(70),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            } if modifiers.control => self.start_search(),
+            Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                repeat: false,
+                ..
+            } if self.page.is_some() || self.search.is_some() => self.navigate(false),
+            Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+            } if self.typing() => {
+                if key == Key::Enter && !repeat {
+                    if self
+                        .search
+                        .as_ref()
+                        .is_some_and(|s| s.filter == Filter::Artists)
+                    {
+                        if let Some(&id) = self.search_artists.first() {
+                            self.action(
+                                Action::Artist(self.search_index.artists[id].name.clone()),
+                                ctx,
+                            )?;
+                        }
+                    } else if let Some(&i) = self.rows.first() {
+                        self.action(Action::Row(i), ctx)?;
+                        if let Some(search) = &mut self.search {
+                            search.focused = false;
+                        }
+                    }
+                } else if self
+                    .search
+                    .as_mut()
+                    .is_some_and(|s| s.edit(key, modifiers, ctx))
+                {
+                    self.reset_results();
+                }
+            }
+            Event::Key {
                 key,
                 pressed: true,
                 repeat: false,
@@ -948,31 +1055,6 @@ impl App {
                     if let Some(text) = self.selection.copied() {
                         ctx.write_clipboard(text);
                     }
-                } else if matches!(key, Key::Escape) && self.page.is_some() {
-                    self.navigate(false);
-                } else if self.search {
-                    match key {
-                        Key::Escape => {
-                            self.search = false;
-                            self.query.clear();
-                            self.list();
-                        }
-                        Key::Backspace => {
-                            self.query.pop();
-                            self.scroll = 0.;
-                            self.target_scroll = 0.;
-                            self.list();
-                        }
-                        Key::Enter => {
-                            if let Some(&i) = self.rows.first() {
-                                self.play(i, true)?;
-                                self.queue_artist = None;
-                                self.playlist = self.tab == Tab::Liked;
-                                self.search = false;
-                            }
-                        }
-                        _ => {}
-                    }
                 } else {
                     match key {
                         Key::Unknown(77)
@@ -984,20 +1066,19 @@ impl App {
                         Key::Right => self.next()?,
                         Key::Left => self.action(Action::Prev, ctx)?,
                         Key::Unknown(79) if modifiers.control => self.action(Action::Add, ctx)?,
-                        Key::Unknown(70) if modifiers.control => self.search = true,
                         _ => {}
                     }
                 }
             }
-            Event::Text(text) if self.search => {
-                self.query.extend(
-                    text.chars()
-                        .filter(|c| !c.is_control())
-                        .take(120usize.saturating_sub(self.query.chars().count())),
-                );
-                self.scroll = 0.;
-                self.target_scroll = 0.;
-                self.list();
+            Event::Text(text)
+            | Event::NativeResult {
+                result: Ok(NativeResponse::Text(text)),
+                ..
+            } if self.typing() => {
+                if let Some(search) = &mut self.search {
+                    search.insert(&text);
+                    self.reset_results();
+                }
             }
             Event::NativeResult { result, .. } => match result {
                 Ok(NativeResponse::Paths(paths)) if !paths.is_empty() => self.add(paths)?,

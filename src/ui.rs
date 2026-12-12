@@ -1,4 +1,9 @@
-use crate::{library, player::BANDS, App};
+use crate::{
+    library,
+    player::BANDS,
+    search::{Filter, Search},
+    App,
+};
 use rusterize::*;
 use std::collections::HashMap;
 
@@ -24,6 +29,9 @@ pub enum Action {
     Add,
     Tab(Tab),
     Search,
+    SearchField,
+    ClearSearch,
+    Filter(Filter),
     Row(usize),
     Title(usize),
     Info(usize),
@@ -423,6 +431,26 @@ fn scrollbar(
     );
     buttons.push((rail, Action::Scrollbar));
 }
+fn list_field(
+    selection: &mut crate::selection::Selection,
+    key: (usize, u8),
+    text: &str,
+    bounds: Rect,
+    style: TextStyle,
+    vertical: std::ops::Range<f32>,
+) {
+    let top = bounds.y.max(vertical.start);
+    let bottom = (bounds.y + bounds.height).min(vertical.end);
+    if bottom > top {
+        selection.fields.push(crate::selection::Field {
+            key,
+            text: text.to_owned(),
+            bounds,
+            clip: rect(bounds.x, top, bounds.width, bottom - top),
+            style,
+        });
+    }
+}
 fn track_fields(
     selection: &mut crate::selection::Selection,
     index: usize,
@@ -434,18 +462,194 @@ fn track_fields(
         (3, title, TextStyle::new(16., TEXT).font("Segoe UI").bold()),
         (4, subtitle, TextStyle::new(13., MUTED).font("Segoe UI")),
     ] {
-        let top = bounds.y.max(vertical.start);
-        let bottom = (bounds.y + bounds.height).min(vertical.end);
-        if bottom > top {
-            selection.fields.push(crate::selection::Field {
-                key: (index, id),
-                text: text.to_owned(),
-                bounds,
-                clip: rect(bounds.x, top, bounds.width, bottom - top),
-                style,
-            });
-        }
+        list_field(
+            selection,
+            (index, id),
+            text,
+            bounds,
+            style,
+            vertical.clone(),
+        );
     }
+}
+fn query_style() -> TextStyle {
+    TextStyle::new(15., TEXT).font("Segoe UI")
+}
+fn query_width(s: &str) -> f32 {
+    measure_text(s, &query_style()).map_or(0., |m| m.width_including_trailing_whitespace)
+}
+fn query_origin(search: &Search, x: f32, right: f32) -> (f32, f32) {
+    let caret = query_width(&search.text[..search.cursor]);
+    let offset = (caret - (right - x - 74.)).max(0.);
+    (x + 36. - offset, caret)
+}
+pub fn query_hit(search: &Search, v: Viewport, mouse_x: f32) -> usize {
+    let l = layout(v);
+    let (origin, _) = query_origin(search, l.split + l.margin, v.size.width - l.margin);
+    let Ok(layout) = rusterize::windows::create_text_layout(
+        &search.text,
+        &query_style(),
+        TextOptions::default(),
+    ) else {
+        return search.text.len();
+    };
+    let mut trailing = windows_core::BOOL::default();
+    let mut inside = windows_core::BOOL::default();
+    let mut hit =
+        rusterize::windows::api::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+    unsafe {
+        let _ = layout.HitTestPoint(mouse_x - origin, 5., &mut trailing, &mut inside, &mut hit);
+    }
+    let units = hit.textPosition + if trailing.as_bool() { hit.length } else { 0 };
+    let mut pos = 0;
+    for (i, c) in search.text.char_indices() {
+        if pos >= units {
+            return i;
+        }
+        pos += c.len_utf16() as u32;
+    }
+    search.text.len()
+}
+fn search_header(
+    app: &App,
+    c: &mut Canvas,
+    buttons: &mut Vec<(Rect, Action)>,
+    x: f32,
+    right: f32,
+    search: &Search,
+) {
+    let back = rect(x, 18., 36., 36.);
+    button(c, buttons, app.pointer, back, Action::Back, false);
+    path(
+        c,
+        &[(x + 21., 28.), (x + 13., 36.), (x + 21., 44.)],
+        MINT,
+        2.,
+        false,
+    );
+    txt(
+        c,
+        "Поиск",
+        x + 44.,
+        48.,
+        if app.view.size.width < 850. { 27. } else { 34. },
+        TEXT,
+        true,
+    );
+    let field = rect(x, 73., right - x, 37.);
+    c.rounded_rect(field, 7., PANEL);
+    c.stroke(
+        Shape::RoundedRect(field, 7.),
+        if search.focused { MINT } else { LINE },
+        1.,
+    );
+    buttons.push((field, Action::SearchField));
+    icon(c, "search", x + 9., 82., 19., MUTED);
+    if !search.text.is_empty() {
+        let clear = rect(right - 34., 76., 31., 31.);
+        button(c, buttons, app.pointer, clear, Action::ClearSearch, false);
+        icon(c, "close", right - 29., 81., 21., MUTED);
+    }
+    let (origin, caret) = query_origin(search, x, right);
+    c.with_save(|c| {
+        c.clip(rect(x + 35., 76., right - x - 70., 30.));
+        if search.text.is_empty() {
+            txt(c, "Трек или исполнитель", x + 38., 97., 15., MUTED, false);
+        }
+        if search.focused {
+            let range = search.selection();
+            if range.is_empty() {
+                c.fill_rect(rect(origin + caret, 82., 1.5, 19.), MINT);
+            } else {
+                let a = query_width(&search.text[..range.start]);
+                let b = query_width(&search.text[..range.end]);
+                c.fill_rect(rect(origin + a, 81., b - a, 21.), Color::hex(0x506447));
+            }
+        }
+        c.text(&search.text, (origin, 97.), query_style());
+    });
+    let mut tx = x;
+    for (filter, label) in [
+        (Filter::All, "Всё".to_owned()),
+        (Filter::Songs, format!("Треки · {}", app.rows.len())),
+        (
+            Filter::Artists,
+            format!("Исполнители · {}", app.search_artists.len()),
+        ),
+    ] {
+        let active = search.filter == filter;
+        let style = TextStyle::new(14., if active { MINT } else { MUTED }).font("Segoe UI");
+        let width = c
+            .measure_text(&label, &style.clone().bold())
+            .map_or(100., |m| m.width.ceil() + 24.);
+        let r = rect(tx, 120., width, 31.);
+        button(c, buttons, app.pointer, r, Action::Filter(filter), active);
+        c.text(
+            label,
+            (tx + 12., 141.),
+            if active { style.bold() } else { style },
+        );
+        tx += width + 5.;
+    }
+    line(c, x, 158., right);
+}
+fn artist_result(
+    c: &mut Canvas,
+    buttons: &mut Vec<(Rect, Action)>,
+    pointer: Point,
+    artist: &crate::search::Artist,
+    x: f32,
+    y: f32,
+    right: f32,
+) -> Rect {
+    let row = rect(x - 6., y, right - x + 12., 55.);
+    button(
+        c,
+        buttons,
+        pointer,
+        row,
+        Action::Artist(artist.name.clone()),
+        false,
+    );
+    let cx = x + 20.;
+    c.circle((cx, y + 27.), 20., Color::hex(0x384134));
+    c.stroke(Shape::Ellipse(rect(cx - 4.5, y + 16., 9., 9.)), MINT, 1.6);
+    let shoulders = Path::builder()
+        .move_to((cx - 9., y + 37.))
+        .cubic_to((cx - 9., y + 26.), (cx + 9., y + 26.), (cx + 9., y + 37.))
+        .build();
+    c.stroke(shoulders, MINT, 1.6);
+    let name = rect(x + 53., y + 3., right - x - 90., 25.);
+    clipped(c, &artist.name, name, 16., TEXT, true);
+    let noun = match (artist.count % 100, artist.count % 10) {
+        (11..=14, _) => "треков",
+        (_, 1) => "трек",
+        (_, 2..=4) => "трека",
+        _ => "треков",
+    };
+    txt(
+        c,
+        &format!("Исполнитель · {} {noun}", artist.count),
+        x + 53.,
+        y + 44.,
+        13.,
+        MUTED,
+        false,
+    );
+    let end = right - 10.;
+    path(
+        c,
+        &[
+            (end - 4., y + 22.),
+            (end + 1., y + 27.),
+            (end - 4., y + 32.),
+        ],
+        MINT,
+        1.6,
+        false,
+    );
+    line(c, x, y + 55., right);
+    name
 }
 pub const PAGE_TOP: f32 = 205.;
 fn page(
@@ -527,12 +731,10 @@ fn page(
         Query::Artist(a) => {
             app.selection.reset_artist();
             let vote = app
-                .tracks
-                .iter()
-                .find(|t| {
-                    t.artist.eq_ignore_ascii_case(a) || t.artist.to_lowercase() == a.to_lowercase()
-                })
-                .map_or(0, |t| t.artist_vote);
+                .artist_votes
+                .get(&library::artist_key(a))
+                .copied()
+                .unwrap_or_default();
             for (offset, n, label) in [
                 (
                     0.,
@@ -840,13 +1042,14 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
     if let Some(q) = app.page.clone() {
         app.online.request(q, false);
     }
-    for i in featured.into_iter().chain(
-        app.rows
-            .iter()
-            .skip((app.scroll / 57.) as usize)
-            .take(l.capacity + 2)
-            .copied(),
-    ) {
+    let first = (app.scroll / 57.) as usize;
+    let end = (first + l.capacity + 2).min(app.row_count());
+    let artists = app.visible_artists().len();
+    let tracks = first.saturating_sub(artists)..end.saturating_sub(artists);
+    for i in featured
+        .into_iter()
+        .chain(app.rows[tracks.clone()].iter().copied())
+    {
         let t = &app.tracks[i];
         if !t.embedded {
             app.online.request(crate::online::Query::track(t), true);
@@ -1034,74 +1237,70 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
         );
     }
 
-    txt(
-        c,
-        match app.tab {
-            Tab::ForYou => "Рекомендации",
-            Tab::All => "Медиатека",
-            Tab::Liked => "Любимые треки",
-        },
-        x,
-        48.,
-        if w < 850. { 27. } else { 34. },
-        TEXT,
-        true,
-    );
-    let sr = rect(right - 33., 76., 33., 33.);
-    button(c, &mut buttons, pointer, sr, Action::Search, app.search);
-    icon(
-        c,
-        if app.search { "close" } else { "search" },
-        sr.x + 6.,
-        sr.y + 6.,
-        21.,
-        MUTED,
-    );
-    let mut tx = x;
-    for (tab, label, bw) in [
-        (Tab::ForYou, "Для вас", 76.),
-        (Tab::All, "Все треки", 89.),
-        (Tab::Liked, "Лайки", 69.),
-    ] {
-        let r = rect(tx, 76., bw, 33.);
-        button(
-            c,
-            &mut buttons,
-            pointer,
-            r,
-            Action::Tab(tab),
-            app.tab == tab,
-        );
+    if let Some(search) = &app.search {
+        search_header(app, c, &mut buttons, x, right, search);
+    } else {
         txt(
             c,
-            label,
-            tx + 12.,
+            match app.tab {
+                Tab::ForYou => "Рекомендации",
+                Tab::All => "Медиатека",
+                Tab::Liked => "Любимые треки",
+            },
+            x,
+            48.,
+            if w < 850. { 27. } else { 34. },
+            TEXT,
+            true,
+        );
+        let mut tx = x;
+        for (tab, label, bw) in [
+            (Tab::ForYou, "Для вас", 76.),
+            (Tab::All, "Все треки", 89.),
+            (Tab::Liked, "Лайки", 69.),
+        ] {
+            let r = rect(tx, 76., bw, 33.);
+            button(
+                c,
+                &mut buttons,
+                pointer,
+                r,
+                Action::Tab(tab),
+                app.tab == tab,
+            );
+            txt(
+                c,
+                label,
+                tx + 12.,
+                98.,
+                14.,
+                if app.tab == tab { MINT } else { MUTED },
+                app.tab == tab,
+            );
+            tx += bw + 5.;
+        }
+        let sx = (right - 244.).max(tx + 10.);
+        let sr = rect(sx, 76., right - sx, 33.);
+        c.rounded_rect(sr, 6., PANEL);
+        if sr.contains(pointer) {
+            c.stroke(Shape::RoundedRect(sr, 6.), FAINT, 1.);
+        }
+        buttons.push((sr, Action::Search));
+        icon(c, "search", sx + 9., 83., 19., MUTED);
+        txt(
+            c,
+            if sr.width < 190. {
+                "Поиск"
+            } else {
+                "Трек или исполнитель"
+            },
+            sx + 35.,
             98.,
             14.,
-            if app.tab == tab { MINT } else { MUTED },
-            app.tab == tab,
-        );
-        tx += bw + 5.;
-    }
-    line(c, x, 122., right);
-    let mut row_y = l.start - app.scroll % 57.;
-    if app.search || !app.query.is_empty() {
-        let r = rect(x, 127., right - x, 29.);
-        c.rounded_rect(r, 4., PANEL);
-        icon(c, "search", x + 7., 132., 17., FAINT);
-        clipped(
-            c,
-            if app.query.is_empty() {
-                "Поиск по медиатеке…"
-            } else {
-                &app.query
-            },
-            rect(x + 32., 129., right - x - 38., 25.),
-            14.,
-            TEXT,
+            MUTED,
             false,
         );
-    } else {
+        line(c, x, 122., right);
         txt(
             c,
             &format!("Треки · {}", app.rows.len()),
@@ -1125,9 +1324,9 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
             false,
         );
     }
-    if app.rows.is_empty() {
+    if app.row_count() == 0 {
         let mid = (l.start + (foot - 40. - l.start) * 0.43).max(l.start + 28.);
-        let (head, sub) = if !app.query.is_empty() {
+        let (head, sub) = if app.search.is_some() && !app.tracks.is_empty() {
             (
                 "Ничего не найдено",
                 "Попробуйте другое название или исполнителя.",
@@ -1148,7 +1347,9 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
         c.rounded_rect(rect(x, mid - 52., 43., 41.), 9., PANEL);
         icon(
             c,
-            if app.tab == Tab::Liked {
+            if app.search.is_some() && !app.tracks.is_empty() {
+                "search"
+            } else if app.tab == Tab::Liked {
                 "heart"
             } else {
                 "folder"
@@ -1179,12 +1380,23 @@ pub(super) fn draw(app: &mut App, c: &mut Canvas, v: Viewport) {
     c.save();
     c.clip(rect(split, l.start, w - split, list_end - l.start));
     let row_buttons = buttons.len();
-    for &i in app
-        .rows
-        .iter()
-        .skip((app.scroll / 57.) as usize)
-        .take(l.capacity + 2)
-    {
+    let mut row_y = l.start - app.scroll % 57.;
+    for &id in &app.search_artists[first.min(artists)..end.min(artists)] {
+        let artist = &app.search_index.artists[id];
+        let bounds = artist_result(c, &mut buttons, pointer, artist, x, row_y, right);
+        if app.page.is_none() {
+            list_field(
+                &mut app.selection,
+                (id, 5),
+                &artist.name,
+                bounds,
+                TextStyle::new(16., TEXT).font("Segoe UI").bold(),
+                l.start..list_end,
+            );
+        }
+        row_y += 57.;
+    }
+    for &i in &app.rows[tracks] {
         if row_y >= list_end {
             break;
         }
